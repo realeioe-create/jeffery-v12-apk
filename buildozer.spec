@@ -33,6 +33,15 @@ fullscreen = 0
 
 # (list) The Android archs to build for
 android.archs = arm64-v8a, armeabi-v7a
+# (int) Target Android API, should be as high as possible.
+android.api = 33
+
+# (int) Minimum API your APK / AAB will support.
+android.minapi = 21
+
+# (str) Android build-tools version to use
+android.build_tools_version = 33.0.2
+
 
 [buildozer]
 
