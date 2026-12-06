@@ -1,0 +1,338 @@
+import os
+import sys
+import csv
+import json
+import time
+import socket
+import ssl
+import threading
+from datetime import datetime, timezone
+import requests
+
+socket.setdefaulttimeout(1.2)
+ssl._create_default_https_context = ssl._create_unverified_context
+
+from kivy.app import App
+from kivy.clock import Clock
+from kivy.core.window import Window
+from kivy.uix.boxlayout import BoxLayout
+from kivy.uix.gridlayout import GridLayout
+from kivy.uix.label import Label
+from kivy.uix.button import Button
+from kivy.uix.textinput import TextInput
+from kivy.uix.scrollview import ScrollView
+from kivy.utils import platform
+
+try:
+    from polymarket_us import PolymarketUS
+except ImportError:
+    PolymarketUS = None
+
+Window.clearcolor = (0.07, 0.08, 0.11, 1)
+
+# ==============================================================================
+#  JEFFERY V12 DEFAULT PARAMETERS
+# ==============================================================================
+API_TIMEOUT_SEC = 1.0
+MAX_BANKROLL_PCT = 0.20
+MAX_SINGLE_TRADE_USD = 3.00
+MIN_TRADE_USD = 1.00
+SL_ESCALATION_STEP = 0.08
+COOLDOWN_AFTER_LOSSES = 0
+COOLDOWN_SECONDS = 0
+
+STARTING_BANKROLL = 16.00
+BET_AMOUNT_USD = 2.40
+
+EARLY_START_SEC = 260
+EARLY_ENTRY_SEC = 210
+EARLY_SL = 0.39
+EARLY_PANIC_SL = 0.41
+EARLY_TP_RUNNER = 0.82
+
+MID_ENTRY_SEC = 120
+MID_SL = 0.40
+MID_PANIC_SL = 0.49
+MID_TP_RUNNER = 0.82
+
+LATE_ENTRY_SEC = 75
+LATE_MIN_BUY = 1.05
+LATE_MAX_BUY = 1.05
+LATE_SL = 0.56
+LATE_PANIC_SL = 0.59
+LATE_TP_RUNNER = 0.84
+
+MAX_SL_DROP = 0.20
+MAX_PANIC_DROP = 0.12
+MAX_HOLD_SEC = 210
+MAX_API_FREEZE_SEC = 20
+TIME_STOP_MIN_BID = 0.45
+
+BUY_FILL_BUFFER = 0.02
+SELL_FILL_BUFFER = 0.03
+
+USE_9MA_FILTER = True
+MA_DIFF_MIN = 38.0
+MIN_15M_RANGE = 35.0
+MIN_MA_SLOPE = 18.0
+
+COINBASE_URL = "https://coinbase.com"
+COINBASE_TICKER_URL = "https://coinbase.com"
+KRAKEN_URL = "https://kraken.com"
+
+
+class JefferyAndroidApp(App):
+    def build(self):
+        self.title = "Jeffery V12 Bot"
+        self.running = False
+        self.bot_thread = None
+
+        # App storage directory (Android internal storage or local folder)
+        self.data_dir = self.user_data_dir if platform == "android" else os.path.dirname(os.path.abspath(__file__))
+        os.makedirs(self.data_dir, exist_ok=True)
+        self.config_path = os.path.join(self.data_dir, "jeffery_config.json")
+        self.csv_path = os.path.join(self.data_dir, "jeffery_v12_coinbase_trades.csv")
+
+        # Load saved settings
+        cfg = self.load_config()
+        self.dry_run = cfg.get("dry_run", True)
+        self.entry_offset = round(cfg.get("entry_offset", 0.00), 2)
+        self.api_key_id = cfg.get("key_id", "")
+        self.api_secret = cfg.get("secret_key", "")
+
+        # Keep Android screen/CPU awake while trading
+        if platform == "android":
+            try:
+                from android import mActivity
+                from jnius import autoclass
+                WindowManager = autoclass("android.view.WindowManager$LayoutParams")
+                mActivity.getWindow().addFlags(WindowManager.FLAG_KEEP_SCREEN_ON)
+            except Exception:
+                pass
+
+        root = BoxLayout(orientation="vertical", padding=14, spacing=10)
+
+        # --- HEADER ---
+        header = Label(
+            text="[b]JEFFERY V12 COINBASE — ANDROID[/b]",
+            markup=True,
+            font_size="20sp",
+            size_hint_y=None,
+            height=40,
+            color=(0.2, 0.85, 0.55, 1),
+        )
+        root.add_widget(header)
+
+        # --- MODE & ENTRY PRICE CONTROLS ---
+        ctrl_grid = GridLayout(cols=2, spacing=8, size_hint_y=None, height=110)
+
+        self.mode_btn = Button(
+            text="MODE: PAPER (DRY RUN)" if self.dry_run else "MODE: LIVE TRADING",
+            bold=True,
+            background_normal="",
+            background_color=(0.15, 0.45, 0.85, 1) if self.dry_run else (0.85, 0.2, 0.2, 1),
+        )
+        self.mode_btn.bind(on_press=self.toggle_mode)
+        ctrl_grid.add_widget(self.mode_btn)
+
+        self.run_btn = Button(
+            text="START BOT",
+            bold=True,
+            background_normal="",
+            background_color=(0.15, 0.7, 0.35, 1),
+        )
+        self.run_btn.bind(on_press=self.toggle_bot)
+        ctrl_grid.add_widget(self.run_btn)
+
+        # Entry price adjuster (-1c / +1c)
+        adj_box = BoxLayout(orientation="horizontal", spacing=4)
+        dec_btn = Button(text="-1c Entry", bold=True, background_normal="", background_color=(0.25, 0.28, 0.35, 1))
+        inc_btn = Button(text="+1c Entry", bold=True, background_normal="", background_color=(0.25, 0.28, 0.35, 1))
+        dec_btn.bind(on_press=lambda x: self.adjust_entry(-0.01))
+        inc_btn.bind(on_press=lambda x: self.adjust_entry(0.01))
+        adj_box.add_widget(dec_btn)
+        adj_box.add_widget(inc_btn)
+        ctrl_grid.add_widget(adj_box)
+
+        self.band_lbl = Label(
+            text=self.format_band_text(),
+            font_size="13sp",
+            color=(0.9, 0.9, 0.9, 1),
+        )
+        ctrl_grid.add_widget(self.band_lbl)
+        root.add_widget(ctrl_grid)
+
+        # --- POLYMARKET API CREDENTIALS ---
+        api_box = BoxLayout(orientation="vertical", spacing=6, size_hint_y=None, height=130)
+        self.key_input = TextInput(
+            text=self.api_key_id,
+            hint_text="Polymarket US Key ID",
+            multiline=False,
+            size_hint_y=None,
+            height=38,
+        )
+        self.sec_input = TextInput(
+            text=self.api_secret,
+            hint_text="Polymarket US Secret Key",
+            password=True,
+            multiline=False,
+            size_hint_y=None,
+            height=38,
+        )
+        save_btn = Button(
+            text="SAVE API KEYS",
+            size_hint_y=None,
+            height=38,
+            bold=True,
+            background_normal="",
+            background_color=(0.22, 0.32, 0.45, 1),
+        )
+        save_btn.bind(on_press=self.save_api_keys)
+
+        api_box.add_widget(self.key_input)
+        api_box.add_widget(self.sec_input)
+        api_box.add_widget(save_btn)
+        root.add_widget(api_box)
+
+        # --- LIVE STATUS & CONSOLE LOG ---
+        self.status_lbl = Label(
+            text="Status: IDLE | Bank: $16.00 | W:0 L:0",
+            font_size="14sp",
+            bold=True,
+            size_hint_y=None,
+            height=30,
+            color=(1, 0.85, 0.3, 1),
+        )
+        root.add_widget(self.status_lbl)
+
+        self.scroll = ScrollView(size_hint=(1, 1))
+        self.log_lbl = Label(
+            text="Ready. Enter API keys, set Paper/Live mode, and tap START BOT.\n",
+            size_hint_y=None,
+            halign="left",
+            valign="top",
+            font_size="12sp",
+            color=(0.82, 0.92, 0.85, 1),
+        )
+        self.log_lbl.bind(texture_size=self.log_lbl.setter("size"))
+        self.log_lbl.bind(width=lambda *x: setattr(self.log_lbl, "text_size", (self.scroll.width - 10, None)))
+        self.scroll.add_widget(self.log_lbl)
+        root.add_widget(self.scroll)
+
+        return root
+
+    def load_config(self):
+        if os.path.exists(self.config_path):
+            try:
+                with open(self.config_path, "r") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {}
+
+    def save_config(self):
+        with open(self.config_path, "w") as f:
+            json.dump({
+                "dry_run": self.dry_run,
+                "entry_offset": self.entry_offset,
+                "key_id": self.api_key_id,
+                "secret_key": self.api_secret,
+            }, f)
+
+    def format_band_text(self):
+        e_min = round((0.45 + self.entry_offset) * 100)
+        e_max = round((0.66 + self.entry_offset) * 100)
+        m_min = round((0.49 + self.entry_offset) * 100)
+        m_max = round((0.69 + self.entry_offset) * 100)
+        return f"Early: {e_min}-{e_max}c | Mid: {m_min}-{m_max}c"
+
+    def toggle_mode(self, _):
+        if self.running:
+            self.log("[BLOCK] Stop the bot before switching Paper / Live mode.")
+            return
+        self.dry_run = not self.dry_run
+        self.mode_btn.text = "MODE: PAPER (DRY RUN)" if self.dry_run else "MODE: LIVE TRADING"
+        self.mode_btn.background_color = (0.15, 0.45, 0.85, 1) if self.dry_run else (0.85, 0.2, 0.2, 1)
+        self.save_config()
+        self.log(f"[MODE] Switched to {'PAPER (DRY RUN)' if self.dry_run else 'LIVE TRADING'}")
+
+    def adjust_entry(self, delta):
+        self.entry_offset = round(max(-0.20, min(0.20, self.entry_offset + delta)), 2)
+        self.band_lbl.text = self.format_band_text()
+        self.save_config()
+        self.log(f"[ENTRY BAND] Adjusted offset to {self.entry_offset*100:+.0f}c -> {self.band_lbl.text}")
+
+    def save_api_keys(self, _):
+        self.api_key_id = self.key_input.text.strip()
+        self.api_secret = self.sec_input.text.strip()
+        self.save_config()
+        self.log("[CONFIG] Polymarket API keys saved securely on device.")
+
+    def log(self, msg):
+        def _append(_dt):
+            lines = (self.log_lbl.text + msg + "\n").splitlines()[-80:]
+            self.log_lbl.text = "\n".join(lines) + "\n"
+            self.scroll.scroll_y = 0
+        Clock.schedule_once(_append, 0)
+
+    def update_status(self, text):
+        Clock.schedule_once(lambda dt: setattr(self.status_lbl, "text", text), 0)
+
+    def toggle_bot(self, _):
+        if not self.running:
+            if not self.api_key_id or not self.api_secret:
+                self.log("[ERROR] Please enter and save your Polymarket Key ID and Secret Key first.")
+                return
+            if PolymarketUS is None:
+                self.log("[ERROR] polymarket-us package not installed in build.")
+                return
+            self.running = True
+            self.run_btn.text = "STOP BOT"
+[app]
+title = Jeffery V12 Bot
+package.name = jefferyv12
+package.domain = org.jefferybot
+source.dir = .
+source.include_exts = py,png,jpg,kv,atlas,json,csv
+version = 1.2.0
+
+requirements = python3,kivy,requests,urllib3,certifi,charset-normalizer,idna,cryptography,pyjwt,polymarket-us,pyjnius
+
+icon.filename = %(source.dir)s/icon.png
+orientation = portrait
+fullscreen = 0
+
+android.permissions = INTERNET,ACCESS_NETWORK_STATE,WAKE_LOCK
+android.api = 33
+android.minapi = 24
+android.archs = arm64-v8a
+android.allow_backup = True
+
+[buildozer]
+log_level = 2
+warn_on_root = 0
+from PIL import Image, ImageDraw, ImageFont
+
+size = 512
+img = Image.new("RGBA", (size, size), (14, 19, 28, 255))
+draw = ImageDraw.Draw(img)
+
+# Outer neon emerald ring
+draw.rounded_rectangle([24, 24, 488, 488], radius=110, outline=(38, 217, 130, 255), width=18)
+
+# Bullish & bearish candlestick bars in background
+draw.rectangle([95, 290, 145, 410], fill=(220, 65, 65, 180))
+draw.rectangle([185, 220, 235, 410], fill=(38, 217, 130, 200))
+draw.rectangle([275, 165, 325, 410], fill=(38, 217, 130, 220))
+draw.rectangle([365, 110, 415, 410], fill=(245, 195, 55, 235))
+
+# Bold "J12" badge text
+try:
+    font = ImageFont.truetype("arialbd.ttf", 150)
+except Exception:
+    font = ImageFont.load_default()
+
+draw.text((125, 175), "J12", fill=(255, 255, 255, 255), font=font)
+img.save("icon.png")
+print("Saved custom icon.png!")
+
