@@ -15,6 +15,7 @@ fullscreen = 0
 android.permissions = INTERNET,ACCESS_NETWORK_STATE,WAKE_LOCK
 android.api = 33
 android.minapi = 24
+android.build_tools = 34.0.0
 android.archs = arm64-v8a
 android.allow_backup = True
 
